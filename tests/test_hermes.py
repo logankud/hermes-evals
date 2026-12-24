@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_evals.hermes import HermesAgent, to_trajectory
+from hermes_evals.hermes import HermesAgent, SandboxAgent, describe, to_trajectory
 from hermes_evals.models import HarnessError, Step
 
 SESSION = json.loads((Path(__file__).parent / "fixtures" / "hermes_run.json").read_text())["session"]
@@ -109,3 +109,60 @@ def test_fetch_targets_the_clone_over_ssh_as_one_quoted_string():
         assert agent.commands[-1] == [
             "ssh", "-o", "BatchMode=yes", "box",
             f"hermes -p {clone.name} sessions export --session-id s1 --format jsonl -"]
+
+
+# -- a snapshot, restored into a sandbox for every run -------------------------------------
+
+SANDBOX = """#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1" in
+  start) [ -s "$2" ] || { echo "bad file" >&2; exit 1; }; echo building; echo "box$(grep -c ^start "$(dirname "$0")/calls")" ;;
+  exec) shift 2; case "$*" in
+    *"--version") echo "Hermes Agent v0" ;;
+    *" chat "*) read -r q; echo '{"type": "result", "session_id": "s1", "tokens": {"total": 9}}' ;;
+    *"sessions export"*) echo '{"id": "s1", "messages": [{"role": "user", "content": "q"}]}' ;;
+  esac ;;
+esac
+"""
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    script, snapshot = tmp_path / "sandbox.sh", tmp_path / "agent.tar"
+    script.write_text(SANDBOX)
+    script.chmod(0o755)
+    snapshot.write_text("the agent")
+
+    def calls():
+        return [line.split()[:2] for line in (tmp_path / "calls").read_text().splitlines()]
+    return str(script), str(snapshot), calls
+
+
+def test_every_run_gets_its_own_sandbox_and_all_are_deleted(sandbox):
+    script, snapshot, calls = sandbox
+    with SandboxAgent(sandbox=script, snapshot=snapshot, profile="cos").clone() as copy:
+        assert describe(copy.snapshot) == "agent.tar/cos" and len(copy.snapshot["snapshot_sha256"]) == 16
+        for _ in range(2):
+            raw, error = copy.ask("q")
+            assert raw["id"] == "s1" and error is None
+    box1, box2, box3 = ([c for c in calls() if c[1:] == [f"box{n}"]] for n in (1, 2, 3))
+    assert [c[0] for c in box2] == [c[0] for c in box3] == ["exec", "exec", "stop"]  # chat, then export
+    assert box1[-1][0] == "stop"  # only described the agent
+    assert calls()[-1] == ["down"]
+
+
+def test_a_failed_run_still_deletes_its_sandbox(sandbox):
+    script, snapshot, calls = sandbox
+    agent = SandboxAgent(sandbox=script, snapshot=snapshot)
+    with pytest.raises(RuntimeError, match="boom"), agent.clone(), agent.fresh():
+        raise RuntimeError("boom")
+    assert calls()[-2:] == [["stop", "box2"], ["down"]]
+
+
+def test_a_snapshot_that_cannot_be_restored_says_why(sandbox, tmp_path):
+    script, _, _ = sandbox
+    (tmp_path / "empty.tar").touch()
+    with pytest.raises(HarnessError, match="bad file"), SandboxAgent(script, str(tmp_path / "empty.tar")).clone():
+        pass
+    with pytest.raises(HarnessError, match="no snapshot file"):
+        SandboxAgent(script, str(tmp_path / "missing.tar"))

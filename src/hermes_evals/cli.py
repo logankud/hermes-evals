@@ -11,7 +11,7 @@ from pathlib import Path
 from . import calibrate, report
 from .config import load_dataset, load_job
 from .evaluators import check_judge_keys
-from .hermes import HermesAgent
+from .hermes import HermesAgent, SandboxAgent
 from .models import HarnessError
 from .runner import grade, infer, new_run_dir
 from .stats import corrected_pass_rate
@@ -21,6 +21,7 @@ def _job_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("job", help="job file, e.g. jobs/smoke.yaml")
     p.add_argument("--dataset", help="dataset folder (overrides the job)")
     p.add_argument("--ssh", help="run Hermes on this SSH host instead of locally")
+    p.add_argument("--agent", metavar="FILE", help="snapshot to restore for every run; the job names the sandbox")
     p.add_argument("--profile", help="Hermes profile to clone and evaluate (default: default)")
     p.add_argument("--model", help="model for the agent (default: the profile's)")
     p.add_argument("--provider", help="provider for the agent (default: the profile's)")
@@ -58,15 +59,15 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = getattr(args, "run_dir", None)
     try:
         if args.command in ("eval", "infer"):
-            job = load_job(args.job, dataset=args.dataset, ssh=args.ssh, profile=args.profile, model=args.model,
-                           provider=args.provider, limit=args.limit, reps=args.reps)
+            job = load_job(args.job, dataset=args.dataset, ssh=args.ssh, snapshot=args.agent, profile=args.profile,
+                           model=args.model, provider=args.provider, limit=args.limit, reps=args.reps)
             if args.command == "eval":
                 cases = load_dataset(job.dataset).cases
                 check_judge_keys(cases[: job.limit] if job.limit else cases)
             run_dir = new_run_dir(job)
             print(f"{args.command} {job.name}: {job.dataset} → {run_dir}", flush=True)
             try:
-                agent = HermesAgent(**job.agent)
+                agent = (SandboxAgent if "sandbox" in job.agent else HermesAgent)(**job.agent)
             except TypeError as exc:
                 raise HarnessError(f"{args.job}: bad setting under 'agent': {exc}") from exc
             infer(job, agent, run_dir)

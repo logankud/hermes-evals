@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .config import Job, load_dataset
 from .evaluators import evaluate
-from .hermes import HermesAgent, to_trajectory
+from .hermes import HermesAgent, describe, to_trajectory
 from .models import HarnessError, RunScore
 
 META_FILE, TRAJECTORIES_FILE, SCORES_FILE = "run.json", "trajectories.jsonl", "scores.jsonl"
@@ -43,8 +43,9 @@ def infer(job: Job, agent: HermesAgent, run_dir: Path) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     traj_path = run_dir / TRAJECTORIES_FILE
 
+    logger.info("preparing a copy of the agent (a sandbox's first start can take several minutes)...")
     with agent.clone() as clone:  # deleted when the block exits, however it exits
-        logger.info("agent: %s cloned to %s", clone.snapshot.get("profile", "?"), clone.name)
+        logger.info("agent: %s", describe(clone.snapshot))
         (run_dir / META_FILE).write_text(json.dumps({
             "job": job.name,
             "started_at": _now(),
@@ -60,18 +61,16 @@ def infer(job: Job, agent: HermesAgent, run_dir: Path) -> Path:
             for rep in range(1, job.reps + 1):
                 step += 1
                 run_id = f"{case.id}-r{rep}"
-                session_id, error = clone.run(case.input)  # raises on setup failures
-                raw = clone.fetch(session_id)
+                raw, error = clone.ask(case.input)  # raises on setup failures
                 traj = to_trajectory(raw)
                 record = {"run_id": run_id, "case_id": case.id, "rep": rep, "input": case.input,
-                          "session_id": session_id, "error": error, "raw": raw, "trajectory": asdict(traj)}
+                          "session_id": raw["id"], "error": error, "raw": raw, "trajectory": asdict(traj)}
                 with traj_path.open("a") as f:
                     f.write(json.dumps(record) + "\n")
                 cost = f"${traj.cost_usd:.4f}" if traj.cost_usd is not None else "$?"
                 status = f"  ERROR {error[:60]}" if error else ""
                 logger.info(f"[{step}/{total}] {run_id:<28} {traj.total_duration_s:>6.1f}s  {traj.total_steps} steps  "
                     f"{traj.total_tool_calls} tool calls  {traj.total_tokens:,} tokens  {cost}{status}")
-    logger.info("agent: deleted %s", clone.name)
     return run_dir
 
 

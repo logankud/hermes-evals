@@ -10,6 +10,7 @@ from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
+from .hermes import describe
 from .models import HarnessError, RunScore
 from .runner import load_run
 from .stats import PassRate, pass_rate
@@ -93,7 +94,7 @@ def summary(run_dir: Path) -> str:
         return "n/a" if x is None else f"{100 * x:.0f}%"
 
     a = m["agent"]
-    agent = f"{a.get('ssh') or 'local'}/{a.get('profile')}  ·  {a.get('model')}"
+    agent = f"{describe(a)}  ·  {a.get('model')}"
     lines = [
         f"{m['job']}  ·  {m['dataset']['name']} v{m['dataset']['version']}  ·  {agent}",
         f"pass rate {pct(o['rate'])}  (95% CI {pct(o['lo'])}–{pct(o['hi'])})  over {o['n_cases']} cases, {o['n_runs']} runs",

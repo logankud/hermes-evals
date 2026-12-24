@@ -19,7 +19,7 @@ class Job:
     dataset: Path
     reps: int = 1
     limit: int | None = None
-    agent: dict[str, Any] = field(default_factory=dict)  # HermesAgent settings: ssh, profile, model, ...
+    agent: dict[str, Any] = field(default_factory=dict)  # HermesAgent or SandboxAgent settings
 
 
 @dataclass
@@ -36,7 +36,7 @@ def load_job(path: str | Path, **overrides: Any) -> Job:
     path = Path(path)
     data = yaml.safe_load(path.read_text()) or {}
     agent = dict(data.get("agent") or {})
-    for key in ("ssh", "profile", "model", "provider"):
+    for key in ("ssh", "snapshot", "profile", "model", "provider"):
         if overrides.get(key) is not None:
             agent[key] = overrides[key]
     dataset = overrides.get("dataset") or data.get("dataset")

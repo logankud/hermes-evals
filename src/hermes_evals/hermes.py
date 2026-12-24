@@ -1,6 +1,6 @@
-"""The Hermes agent under test, reached locally or over SSH.
+"""The Hermes agent under test: a profile on this machine or over SSH, or a copy restored from a snapshot file.
 
-Every inference run happens on a throwaway clone of the profile:
+A profile is tested on a throwaway clone. Every inference run happens on a throwaway clone of the profile:
 
     with agent.clone() as clone:        # hermes profile create <clone> --clone --clone-from <profile>
         clone.snapshot                  # what is under test: model, MCP servers, skills, fingerprints
@@ -8,11 +8,14 @@ Every inference run happens on a throwaway clone of the profile:
         clone.fetch(session_id)         # hermes -p <clone> sessions export ... -> raw record
                                         # leaving the block deletes the clone, however it is left
 
+    clone.ask(input)                    # run + fetch -> (raw record, error)
     to_trajectory(raw)                  # raw record -> Trajectory, used by infer and again by grade
 
 The clone carries config, credentials, SOUL.md, skills and MCP servers, but not memories, session history or
 messaging channels, so eval runs can't change the real profile or reach its chat channels. Records must be
 fetched inside the block, because the sessions live in the clone.
+
+A snapshot (SandboxAgent) is restored afresh for every run, so nothing one case teaches or changes reaches the next.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -120,6 +124,56 @@ class HermesAgent:
         return proc
 
 
+class SandboxAgent(HermesAgent):
+    """A whole agent restored from a snapshot file, once per run, in a throwaway sandbox.
+
+    `sandbox` is a command that knows how to make one. The harness calls:
+        <sandbox> start FILE     restore FILE into a new sandbox; the last line printed is its ID
+        <sandbox> exec ID CMD    run CMD in it, with stdin
+        <sandbox> stop ID        delete it
+        <sandbox> down           clean up anything shared, after the last run
+    So the same evaluation works with Docker here, in CI, or with a hosted sandbox.
+    """
+
+    START_TIMEOUT_S = 1800  # the first start may build an image
+
+    def __init__(self, sandbox: str, snapshot: str, **settings: Any):
+        super().__init__(**settings)
+        if self.ssh:
+            raise HarnessError("a snapshot runs in a sandbox, so it can't be combined with ssh")
+        if not Path(snapshot).is_file():
+            raise HarnessError(f"no snapshot file at {snapshot}")
+        self.sandbox, self.snapshot_file, self._id = shlex.split(sandbox), snapshot, None
+
+    def _command(self, argv: list[str]) -> list[str]:
+        return [*self.sandbox, "exec", self._id, *argv] if self._id else argv
+
+    @contextmanager
+    def fresh(self) -> Iterator[None]:
+        """A new sandbox, holding exactly what the snapshot holds. Commands go to it inside the block."""
+        out = self._exec([*self.sandbox, "start", self.snapshot_file], timeout=self.START_TIMEOUT_S)
+        if out.returncode != 0 or not out.stdout.strip():
+            raise HarnessError(f"could not start a sandbox: {_tail(out)}")
+        sandbox_id = out.stdout.strip().splitlines()[-1]
+        self._id = sandbox_id
+        try:
+            yield
+        finally:
+            self._id = None
+            self._exec([*self.sandbox, "stop", sandbox_id])
+
+    @contextmanager
+    def clone(self) -> Iterator[SandboxRuns]:
+        try:
+            with self.fresh():
+                snapshot = self._snapshot(self.profile)
+            snapshot["snapshot"] = Path(self.snapshot_file).name
+            snapshot["snapshot_sha256"] = hashlib.sha256(Path(self.snapshot_file).read_bytes()).hexdigest()[:16]
+            yield SandboxRuns(self, self.profile, snapshot)
+        finally:
+            self._exec([*self.sandbox, "down"])
+
+
 class HermesClone:
     """A live, throwaway clone of the profile. Only exists inside `with agent.clone() as clone:`."""
 
@@ -152,6 +206,27 @@ class HermesClone:
         if not rows:
             raise HarnessError(f"session {session_id} could not be exported: {_tail(out)}")
         return rows[0]
+
+    def ask(self, input: str) -> tuple[dict[str, Any], str | None]:
+        """Run one input and return its raw record, and an error if the run ended badly."""
+        session_id, error = self.run(input)
+        return self.fetch(session_id), error
+
+
+class SandboxRuns(HermesClone):
+    """Like a clone, but every question goes to a new sandbox."""
+
+    agent: SandboxAgent
+
+    def ask(self, input: str) -> tuple[dict[str, Any], str | None]:
+        with self.agent.fresh():
+            return super().ask(input)
+
+
+def describe(snapshot: dict[str, Any]) -> str:
+    """Which agent a run tested, e.g. `my-vps/default` or `agent.tar/chief-of-staff`."""
+    where = snapshot.get("snapshot") or snapshot.get("ssh") or "local"
+    return f"{where}/{snapshot.get('profile')}"
 
 
 def _tail(proc) -> str:

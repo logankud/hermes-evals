@@ -36,7 +36,38 @@ uv run hermes-evals eval jobs/full.yaml --dataset datasets/my-dataset --limit 10
 
 On a Haiku-class model the smoke job costs under a cent.
 
+## Testing a saved agent
+
+An agent that learns can change while you test it, and may be too important to test directly. If you can save yours
+to a file, the harness restores it into a new sandbox for every run, so each case starts from the same state and
+nothing it learns or changes is kept:
+
+```yaml
+# job.yaml
+agent:
+  sandbox: ./sandbox.sh   # how to make a sandbox
+  profile: my-agent
+```
+
+```bash
+uv run hermes-evals eval job.yaml --agent agent.tar
+```
+
+`sandbox` is a script of yours with four commands, so it can use Docker on a laptop or in CI, or a hosted sandbox:
+
+| Called as | It should |
+|---|---|
+| `sandbox.sh start FILE` | restore FILE into a new sandbox and print the sandbox's ID as its last line |
+| `sandbox.sh exec ID CMD...` | run CMD in it, passing stdin, stdout and the exit code through |
+| `sandbox.sh stop ID` | delete it |
+| `sandbox.sh down` | clean up anything the sandboxes shared, after the last run |
+
+[hermes-ops-agent](https://github.com/logankud/hermes-ops-agent) has a working example with Docker. The run records
+the file's name and fingerprint, so results can be traced to the exact agent they came from.
+
 ## How it works
+
+These are the steps for a profile. For a saved agent, a new sandbox for each run takes the place of the clone.
 
 An evaluation is two phases. Run them together with `eval`, or separately.
 
@@ -231,7 +262,7 @@ threshold and every disagreement. `calibration/example/` is a hand-labeled set y
 | Command | What it does |
 |---|---|
 | `hermes-evals eval JOB [overrides]` | infer, then grade: a complete evaluation |
-| `hermes-evals infer JOB [overrides]` | runs the cases on a profile clone and saves trajectories |
+| `hermes-evals infer JOB [overrides]` | runs the cases on a profile clone or a saved agent and saves trajectories |
 | `hermes-evals grade RUN_DIR [--dataset DIR]` | scores saved trajectories and writes `report.html`, with no agent calls |
 | `hermes-evals label RUN_DIR` | writes `failure_tags.csv` for failure analysis |
 | `hermes-evals sample RUN_DIR --into SET --evaluators NAMES` | copies a run's responses into a calibration set, blind |
@@ -262,7 +293,8 @@ with real expected answers, out of git too; see `.gitignore`.
 ```
 src/hermes_evals/
   cli.py          commands             runner.py   infer and grade phases
-  config.py       jobs and datasets    hermes.py   HermesAgent.clone(): run, fetch, delete (local or SSH);
+  config.py       jobs and datasets    hermes.py   HermesAgent: a clone, local or over SSH;
+                                                   SandboxAgent: a saved agent, fresh for each run;
                                                    to_trajectory(): session record → Trajectory
   models.py       Case, Trajectory,
                   Step, Score          stats.py    pass rates, clustered SE, Wilson CIs

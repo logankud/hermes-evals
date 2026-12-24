@@ -38,16 +38,13 @@ class FakeClone:
         self.agent, self.name = agent, "clone-1"
         self.snapshot = {"ssh": None, "profile": "default", "clone": self.name, "model": agent.model}
 
-    def run(self, input):
+    def ask(self, input):
         self.agent.events.append("run")
         if self.agent.fail:
             raise HarnessError("provider error before any output: HTTP 401")
         session_id = f"s{len(self.agent.sessions)}"
         self.agent.sessions[session_id] = input
-        return session_id, None
-
-    def fetch(self, session_id):
-        return session_record(session_id, self.agent.sessions[session_id])
+        return session_record(session_id, input), None
 
 
 class FakeAgent:

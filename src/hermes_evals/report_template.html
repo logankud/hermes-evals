@@ -60,7 +60,7 @@ function header() {
   app.append($('div', {class: 'eyebrow'}, 'hermes-evals report'), $('h1', {}, m.job),
     $('div', {class: 'chips'},
       chip('dataset', `${m.dataset.name} v${m.dataset.version}`),
-      chip('agent', `${t.ssh || 'local'} / ${t.profile}`),
+      chip('agent', `${t.snapshot || t.ssh || 'local'} / ${t.profile}`),
       chip('model', `${t.model} (${t.provider})`),
       chip('MCP', (t.mcp_servers || []).join(', ') || 'none'),
       chip('skills', t.skills),
