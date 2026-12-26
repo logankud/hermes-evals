@@ -9,7 +9,7 @@ A profile is tested on a throwaway clone. Every inference run happens on a throw
                                         # leaving the block deletes the clone, however it is left
 
     clone.ask(input)                    # run + fetch -> (raw record, error)
-    to_trajectory(raw)                  # raw record -> Trajectory, used by infer and again by grade
+    to_trajectory(raw)                  # raw record -> Trajectory (ATIF), used by infer and again by grade
 
 The clone carries config, credentials, SOUL.md, skills and MCP servers, but not memories, session history or
 messaging channels, so eval runs can't change the real profile or reach its chat channels. Records must be
@@ -26,13 +26,13 @@ import shlex
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .models import HarnessError, Step, StepKind, ToolCall, Trajectory
+from .models import HarnessError, Trajectory, atif_document, atif_tool_call
 
 SOURCE_TAG = "hermes-evals"  # session source tag inside the clone
 
@@ -233,50 +233,56 @@ def _tail(proc) -> str:
     return (proc.stderr or proc.stdout or "").strip()[-300:]
 
 
-def to_trajectory(raw: dict[str, Any]) -> Trajectory:
+def to_trajectory(raw: dict[str, Any], version: str = "unknown") -> Trajectory:
     """Convert a `hermes sessions export` row into a Trajectory. Pure: no I/O, so stored records can be
-    re-converted at grading time with the current code."""
-    steps: list[Step] = []
-    calls: list[ToolCall] = []
-    by_id: dict[str, ToolCall] = {}
-    final = ""
+    re-converted at grading time with the current code. `version` is the Hermes version, which the row lacks."""
+    steps: list[dict[str, Any]] = []
+    step_of: dict[str, dict[str, Any]] = {}  # tool call ID -> the step that made the call
     for msg in raw.get("messages") or []:
-        role, ts, content = msg.get("role"), msg.get("timestamp"), msg.get("content") or ""
+        role, content = msg.get("role"), msg.get("content") or ""
+        step: dict[str, Any] = {"message": content}
+        if msg.get("timestamp"):
+            step["timestamp"] = _iso(msg["timestamp"])
         if role == "user":
-            steps.append(Step(StepKind.USER, content, timestamp=ts))
+            steps.append({"source": "user", **step})
         elif role == "assistant":
+            step["source"] = "agent"
             reasoning = msg.get("reasoning") or msg.get("reasoning_content")
             if reasoning:
-                steps.append(Step(StepKind.REASONING, reasoning, timestamp=ts))
-            if content:
-                steps.append(Step(StepKind.ASSISTANT, content, timestamp=ts))
-                final = content
+                step["reasoning_content"] = reasoning
             for tc in msg.get("tool_calls") or []:
-                call = ToolCall(name=tc["function"]["name"], arguments=tc["function"].get("arguments") or "")
-                calls.append(call)
-                by_id[tc["id"]] = call
-                steps.append(Step(StepKind.TOOL_CALL, call.arguments, tool=call.name, timestamp=ts))
+                call = atif_tool_call(tc["id"], tc["function"]["name"], tc["function"].get("arguments") or "")
+                step.setdefault("tool_calls", []).append(call)
+                step_of[tc["id"]] = step
+            steps.append(step)
         elif role == "tool":
-            call = by_id.get(msg.get("tool_call_id"))
-            if call:
-                call.result = content
-            steps.append(Step(StepKind.TOOL_RESULT, content, tool=msg.get("tool_name"), timestamp=ts))
-    user_inputs = [st.content for st in steps if st.kind == StepKind.USER]
+            result = {"content": content}
+            owner = step_of.get(msg.get("tool_call_id"))
+            if owner is None:  # its call is no longer in the record, e.g. after Hermes shortened a long chat
+                owner = {**step, "source": "system", "message": ""}
+                steps.append(owner)
+            else:
+                result["source_call_id"] = msg["tool_call_id"]
+            owner.setdefault("observation", {"results": []})["results"].append(result)
+
+    prompt_tokens = ("input_tokens", "cache_read_tokens", "cache_write_tokens")  # ATIF counts cached ones too
+    metrics: dict[str, Any] = {
+        "total_prompt_tokens": sum(int(raw.get(k) or 0) for k in prompt_tokens),
+        "total_completion_tokens": int(raw.get("output_tokens") or 0),
+        "total_cached_tokens": int(raw.get("cache_read_tokens") or 0),
+        "total_steps": len(steps),
+        "extra": {"llm_calls": int(raw.get("api_call_count") or 0)},
+    }
     cost = raw.get("actual_cost_usd") or raw.get("estimated_cost_usd")
-    input_tokens = sum(int(raw.get(k) or 0) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
-    output_tokens = int(raw.get("output_tokens") or 0)
-    started, ended = raw.get("started_at"), raw.get("ended_at")
-    return Trajectory(
-        session_id=raw["id"],
-        input=user_inputs[0] if user_inputs else "",
-        output=final.strip(),
-        model=raw.get("model"),
-        total_llm_calls=int(raw.get("api_call_count") or 0),
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=input_tokens + output_tokens,
-        cost_usd=float(cost) if cost is not None else None,
-        total_duration_s=round(ended - started, 2) if started and ended else 0.0,
-        steps=steps,
-        tool_calls=calls,
-    )
+    if cost is not None:
+        metrics["total_cost_usd"] = float(cost)
+    if raw.get("started_at") and raw.get("ended_at"):
+        metrics["extra"]["duration_s"] = round(raw["ended_at"] - raw["started_at"], 2)
+    agent = {"name": "hermes-agent", "version": version}
+    if raw.get("model"):
+        agent["model_name"] = raw["model"]
+    return Trajectory(atif_document(agent, steps, session_id=raw["id"], final_metrics=metrics))
+
+
+def _iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).isoformat().replace("+00:00", "Z")

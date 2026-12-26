@@ -11,7 +11,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .hermes import describe
-from .models import HarnessError, RunScore
+from .models import HarnessError, RunScore, Trajectory
 from .runner import load_run
 from .stats import PassRate, pass_rate
 
@@ -37,28 +37,42 @@ def _clean(value):
     return value
 
 
+def _rows(trajectory: Trajectory) -> list[dict]:
+    """The steps as the report lists them: one row per message, thought, tool call and tool result."""
+    rows = []
+    for step in trajectory.steps:
+        calls = step.get("tool_calls", [])
+        speaker = "assistant" if step["source"] == "agent" else step["source"]
+        parts = [("reasoning", None, step.get("reasoning_content")), (speaker, None, step["message"])]
+        for c in calls:
+            text = c.get("extra", {}).get("raw_arguments") or json.dumps(c["arguments"], ensure_ascii=False)
+            parts.append(("tool_call", c["function_name"], text))
+        names = {c["tool_call_id"]: c["function_name"] for c in calls}
+        for r in step.get("observation", {}).get("results", []):
+            parts.append(("tool_result", names.get(r.get("source_call_id")), r.get("content") or "(empty)"))
+        rows += [{"kind": kind, "tool": tool, "content": text[:1200]} for kind, tool, text in parts if text]
+    return rows
+
+
 def build(run_dir: Path) -> dict:
     meta, trajectories, scores = load_run(run_dir)
     if not scores:
         raise HarnessError(f"{run_dir}: not graded yet; run `hermes-evals grade {run_dir}`")
-    traj = {r["run_id"]: r["trajectory"] for r in trajectories}
+    traj = {r["run_id"]: Trajectory(r["trajectory"]) for r in trajectories}
+    totals = {run_id: t.totals() for run_id, t in traj.items()}
     errors = {r["run_id"]: r["error"] for r in trajectories}
     cases: dict[str, dict] = {}
     for rs in scores:
         t = traj[rs.run_id]
         entry = cases.setdefault(rs.case_id, {
-            "id": rs.case_id, "category": rs.category, "input": t["input"], "runs": [],
+            "id": rs.case_id, "category": rs.category, "input": t.input, "runs": [],
         })
         entry["runs"].append({
             "run_id": rs.run_id, "rep": rs.rep, "passed": rs.passed, "scores": [asdict(sc) for sc in rs.scores],
-            "error": errors[rs.run_id], "session_id": t["session_id"], "model": t["model"],
-            "output": t["output"][:3000], "tools_used": t["tools_used"],
-            "total_steps": t["total_steps"], "total_tool_calls": t["total_tool_calls"], "total_llm_calls": t["total_llm_calls"],
-            "input_tokens": t["input_tokens"], "output_tokens": t["output_tokens"], "total_tokens": t["total_tokens"],
-            "cost_usd": t["cost_usd"], "total_duration_s": t["total_duration_s"],
-            "steps": [{"kind": st["kind"], "tool": st["tool"], "content": (st["content"] or "")[:1200]} for st in t["steps"]],
+            "error": errors[rs.run_id], "session_id": t.atif["session_id"], "model": t.atif["agent"].get("model_name"),
+            "output": t.output[:3000], **totals[rs.run_id], "steps": _rows(t),
         })
-    costs = [t["cost_usd"] for t in traj.values() if t["cost_usd"] is not None]
+    costs = [t["cost_usd"] for t in totals.values() if t["cost_usd"] is not None]
     return _clean({
         "meta": meta,
         "overall": asdict(_rate(scores)),
@@ -70,7 +84,7 @@ def build(run_dir: Path) -> dict:
             "passed": sum(rs.passed for rs in scores),
             "errors": sum(bool(e) for e in errors.values()),
             "cost_usd": sum(costs) if costs else None,
-            "tokens": sum(t["total_tokens"] for t in traj.values()),
+            "tokens": sum(t["total_tokens"] for t in totals.values()),
         },
         "cases": list(cases.values()),
         "failure_tags": failure_counts(run_dir, scores),
@@ -113,7 +127,7 @@ def export_failure_sheet(run_dir: Path) -> Path | None:
     failed = [rs for rs in scores if not rs.passed]
     if not failed or path.exists():
         return None
-    responses = {r["run_id"]: r["trajectory"]["output"] for r in trajectories}
+    responses = {r["run_id"]: Trajectory(r["trajectory"]).output for r in trajectories}
     with path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["run_id", "failed_evaluators", "response", f"cause ({'/'.join(CAUSES)})", "note"])

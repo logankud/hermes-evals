@@ -24,7 +24,6 @@ The method follows current practice for validating LLM judges against expert lab
 from __future__ import annotations
 
 import csv
-import dataclasses
 import hashlib
 import json
 import math
@@ -37,7 +36,7 @@ from typing import Any
 from .config import load_dataset
 from .evaluators import DecisionJudgeEvaluator, LLMJudgeEvaluator, build
 from .hermes import to_trajectory
-from .models import HarnessError, Step, ToolCall, Trajectory
+from .models import HarnessError, ToolCall, Trajectory
 from .runner import load_run
 from .stats import cohen_kappa, wilson_interval
 
@@ -76,7 +75,7 @@ def sample(run_dir: Path, set_dir: Path, evaluators: list[str], n: int | None = 
             "case_id": r["case_id"],
             "source": {"run": str(run_dir), "run_id": r["run_id"], "session_id": r["session_id"]},
             "evaluators": specs,
-            "trajectory": dataclasses.asdict(to_trajectory(r["raw"])),
+            "trajectory": to_trajectory(r["raw"], meta["agent"].get("hermes_version", "unknown")).atif,
         })
     set_dir.mkdir(parents=True, exist_ok=True)
     with (set_dir / RECORDS_FILE).open("a") as f:
@@ -107,24 +106,21 @@ def _write_sheet(set_dir: Path) -> None:
         writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         for r in records:
-            t, prev = r["trajectory"], old.get(r["id"], {})
-            tools = "; ".join(f"{c['name']}({(c.get('arguments') or '')[:150]}) -> {(c.get('result') or '')[:150]}"
-                              for c in t.get("tool_calls", []))
+            t, prev = _trajectory(r["trajectory"]), old.get(r["id"], {})
+            tools = "; ".join(f"{c.name}({c.arguments[:150]}) -> {(c.result or '')[:150]}" for c in t.tool_calls)
             writer.writerow({
                 "id": r["id"], "split": prev.get("split") or split_of(r["id"]),
                 **{name: prev.get(name, "") for name in names}, "note": prev.get("note", ""),
-                "input": t.get("input", ""), "output": t.get("output", ""), "tool_calls": tools,
+                "input": t.input, "output": t.output, "tool_calls": tools,
             })
 
 
-def _trajectory(data: dict[str, Any], record_id: str) -> Trajectory:
-    """Rebuild a Trajectory from a record; hand-written records may give only input, output and tool_calls."""
-    fields = {f.name for f in dataclasses.fields(Trajectory) if f.init}
-    kwargs = {k: v for k, v in data.items() if k in fields}
-    kwargs.setdefault("session_id", record_id)
-    kwargs["steps"] = [Step(**s) for s in kwargs.get("steps", [])]
-    kwargs["tool_calls"] = [ToolCall(**c) for c in kwargs.get("tool_calls", [])]
-    return Trajectory(**kwargs)
+def _trajectory(data: dict[str, Any]) -> Trajectory:
+    """A record's trajectory: an ATIF document, or for one written by hand, just input, output and tool_calls."""
+    if "schema_version" in data:
+        return Trajectory(data)
+    calls = [ToolCall(c["name"], c.get("arguments") or "{}", c.get("result")) for c in data.get("tool_calls", [])]
+    return Trajectory.from_parts(data["input"], data["output"], calls)
 
 
 # -- measuring agreement --------------------------------------------------------------------------
@@ -214,7 +210,7 @@ def calibrate(set_dir: Path, evaluator: str, split: str = "dev", threshold: floa
         if isinstance(judge, LLMJudgeEvaluator | DecisionJudgeEvaluator) and not os.environ.get(judge.api_key_env):
             raise HarnessError(f"{evaluator} needs {judge.api_key_env} to calibrate")
         judge_threshold = judge.threshold
-        trajectory = _trajectory(record["trajectory"], record["id"])
+        trajectory = _trajectory(record["trajectory"])
         try:
             score = judge(trajectory.input, expected, trajectory)
             verdicts.append(Verdict(record["id"], LABELS[label], score.score, score.reason))

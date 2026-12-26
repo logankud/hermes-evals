@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Any
+
+# The newest version that Phoenix imports; it rejects 2.0.
+ATIF_VERSION = "ATIF-v1.7"
 
 
 class HarnessError(RuntimeError):
@@ -23,65 +26,95 @@ class Case:
     reference: str | None = None  # the reference solution: how the expected answer was found (a query, a script)
 
 
-class StepKind(StrEnum):
-    """The fixed set of step kinds a trajectory is made of."""
-
-    USER = "user"
-    REASONING = "reasoning"
-    ASSISTANT = "assistant"
-    TOOL_CALL = "tool_call"
-    TOOL_RESULT = "tool_result"
-
-
-@dataclass
-class Step:
-    """One event in the trajectory, in order."""
-
-    kind: StepKind
-    content: str
-    tool: str | None = None
-    timestamp: float | None = None
-
-    def __post_init__(self):
-        self.kind = StepKind(self.kind)  # accepts "tool_call" or StepKind.TOOL_CALL; rejects anything else
-
-
 @dataclass
 class ToolCall:
     name: str
-    arguments: str
+    arguments: str  # as JSON text
     result: str | None = None
 
 
 @dataclass
 class Trajectory:
-    """What the agent did for one input. Evaluators read this and nothing else.
+    """What the agent did for one input: an ATIF document, and the parts of it that evaluators read.
 
-    Fields are ordered so a stored record reads top-down: what went in and out, the totals, then every step.
-    The conversion code fills the recorded facts; the three counts derived from steps are computed here, so they can
-    never disagree with the steps.
+    ATIF (https://github.com/harbor-framework/atif) is an open format for agent runs. Nothing here is specific to
+    Hermes; `hermes.to_trajectory()` does that conversion. Evaluators read this and nothing else.
     """
 
-    session_id: str
-    input: str  # the user message the agent actually received, as recorded
-    output: str  # the agent's final response
-    model: str | None = None
-    tools_used: list[str] = field(init=False)  # distinct tool names, in first-use order
-    total_steps: int = field(init=False)
-    total_tool_calls: int = field(init=False)
-    total_llm_calls: int = 0
-    input_tokens: int = 0  # including cached prompt tokens
-    output_tokens: int = 0
-    total_tokens: int = 0
-    cost_usd: float | None = None
-    total_duration_s: float = 0.0
-    steps: list[Step] = field(default_factory=list)
-    tool_calls: list[ToolCall] = field(default_factory=list)  # every call attempted, paired with its result
+    atif: dict[str, Any]
 
-    def __post_init__(self):
-        self.tools_used = list(dict.fromkeys(c.name for c in self.tool_calls))
-        self.total_steps = len(self.steps)
-        self.total_tool_calls = len(self.tool_calls)
+    @classmethod
+    def from_parts(cls, input: str, output: str, tool_calls: list[ToolCall] | None = None) -> Trajectory:
+        """A minimal trajectory, for tests and calibration records written by hand."""
+        steps: list[dict[str, Any]] = [{"source": "user", "message": input}]
+        if tool_calls:
+            ids = [f"call_{n}" for n in range(1, len(tool_calls) + 1)]
+            steps.append({
+                "source": "agent", "message": "",
+                "tool_calls": [atif_tool_call(i, c.name, c.arguments) for i, c in zip(ids, tool_calls, strict=True)],
+                "observation": {"results": [{"source_call_id": i, "content": c.result}
+                                            for i, c in zip(ids, tool_calls, strict=True) if c.result is not None]},
+            })
+        steps.append({"source": "agent", "message": output})
+        return cls(atif_document({"name": "unknown", "version": "unknown"}, steps))
+
+    @property
+    def steps(self) -> list[dict[str, Any]]:
+        return self.atif["steps"]
+
+    @property
+    def input(self) -> str:
+        """The user message the agent actually received, as recorded."""
+        return next((s["message"] for s in self.steps if s["source"] == "user"), "")
+
+    @property
+    def output(self) -> str:
+        """The agent's final response."""
+        return next((s["message"] for s in reversed(self.steps) if s["source"] == "agent" and s["message"]), "").strip()
+
+    @property
+    def tool_calls(self) -> list[ToolCall]:
+        """Every call attempted, in order, paired with its result."""
+        calls = []
+        for step in self.steps:
+            results = {r.get("source_call_id"): r.get("content") for r in step.get("observation", {}).get("results", [])}
+            for c in step.get("tool_calls", []):
+                raw = c.get("extra", {}).get("raw_arguments")
+                text = json.dumps(c["arguments"], ensure_ascii=False) if raw is None else raw
+                calls.append(ToolCall(c["function_name"], text, results.get(c["tool_call_id"])))
+        return calls
+
+    def totals(self) -> dict[str, Any]:
+        """The run's counts and spend, for the log and the report. Input tokens include cached ones."""
+        m = self.atif.get("final_metrics", {})
+        extra, calls = m.get("extra", {}), self.tool_calls
+        tokens_in, tokens_out = m.get("total_prompt_tokens", 0), m.get("total_completion_tokens", 0)
+        return {
+            "tools_used": list(dict.fromkeys(c.name for c in calls)),
+            "total_steps": len(self.steps), "total_tool_calls": len(calls), "total_llm_calls": extra.get("llm_calls", 0),
+            "input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out,
+            "cost_usd": m.get("total_cost_usd"), "total_duration_s": extra.get("duration_s", 0.0),
+        }
+
+
+def atif_document(agent: dict[str, Any], steps: list[dict[str, Any]], **fields: Any) -> dict[str, Any]:
+    """An ATIF document from its steps, which are numbered here."""
+    numbered = [{"step_id": n, **step} for n, step in enumerate(steps, 1)]
+    return {"schema_version": ATIF_VERSION, **fields, "agent": agent, "steps": numbered}
+
+
+def atif_tool_call(call_id: str, name: str, arguments: str) -> dict[str, Any]:
+    """ATIF arguments are an object, so arguments the model got wrong are kept as text in `extra`."""
+    call: dict[str, Any] = {"tool_call_id": call_id, "function_name": name, "arguments": {}}
+    try:
+        parsed = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        call["arguments"] = parsed
+    else:
+        call["extra"] = {"raw_arguments": arguments}
+    return call
 
 
 @dataclass

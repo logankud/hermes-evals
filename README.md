@@ -81,7 +81,7 @@ infer   1. load the job and its dataset, and validate every case
                                      hermes -p <clone> sessions export --session-id <id>
         6. delete the clone          always, even when a run fails or you press Ctrl-C
 
-grade   7. convert                   each stored raw record → Trajectory
+grade   7. convert                   each stored raw record → Trajectory (ATIF)
         8. score each trajectory     every evaluator on the case: (input, expected, trajectory) → score
         9. report                    pass rates with clustered CIs → scores.jsonl, report.html
 ```
@@ -93,8 +93,9 @@ grade   7. convert                   each stored raw record → Trajectory
 - **The trajectory is Hermes's own session record.** Each `hermes chat` creates exactly one session and prints
   its ID, and `hermes sessions export` returns that session, with every message and tool call, MCP calls
   included, plus token and cost totals. No tracing backend is needed.
-- **The raw record is kept.** Each line of `trajectories.jsonl` stores the record exactly as fetched, and
-  grading re-converts it with the current code. Fixing the conversion needs a regrade, not a rerun.
+- **The raw record is kept.** Each line of `trajectories.jsonl` stores the trajectory and the record it came
+  from, exactly as fetched. Grading re-converts the record with the current code, so fixing the conversion
+  needs a regrade, not a rerun.
 - **Grading needs no agent.** `hermes-evals grade RUN_DIR` rescores saved trajectories with the dataset's
   current evaluators. Fix an evaluator, then regrade the same run as often as you like.
 - **Setup errors stop the run instead of being scored.** If the provider rejects the request before the
@@ -223,23 +224,39 @@ Calibrate a judge against your own labels before trusting its scores; see [METHO
 
 ## Trajectories
 
-Every evaluator reads one `Trajectory` (in `models.py`):
+Trajectories are stored in [ATIF](https://github.com/harbor-framework/atif), an open format for agent runs, so
+other tools can read them. The version is 1.7, the newest that Arize Phoenix imports. `Trajectory` (in
+`models.py`) wraps one ATIF document and gives evaluators the parts they need:
 
 | Field | Meaning |
 |---|---|
 | `input` | the user message the agent actually received, as recorded |
 | `output` | the agent's final response |
-| `tools_used` | distinct tool names, in first-use order |
-| `total_steps`, `total_tool_calls`, `total_llm_calls` | counts for the run |
-| `input_tokens`, `output_tokens`, `total_tokens`, `cost_usd` | spend; input tokens include cached prompt tokens |
-| `total_duration_s` | the session's own duration, without CLI and MCP startup |
-| `model`, `session_id` | what ran, and the upstream record it came from |
-| `steps` | every event in order: `user`, `reasoning`, `assistant`, `tool_call`, `tool_result` |
-| `tool_calls` | every call attempted, with its arguments and paired result |
+| `tool_calls` | every call attempted, in order: `name`, `arguments` (JSON text) and its `result` |
+| `steps` | the ATIF steps: each message, with its reasoning, tool calls and results |
+| `atif` | the whole document, including model, tokens and cost |
 
-`to_trajectory()` in `hermes.py` fills the recorded facts. `tools_used`, `total_steps` and `total_tool_calls` are computed from the
-steps and tool calls, so they always agree with them. Whether a run errored is stored next to the trajectory
-in `trajectories.jsonl`, because it comes from the run, not the record.
+Whether a run errored is stored next to the trajectory in `trajectories.jsonl`, because it comes from the run,
+not the record.
+
+To browse a run in Phoenix, with `arize-phoenix-client` installed:
+
+```python
+import json
+from phoenix.client import Client
+from phoenix.client.helpers.atif import upload_atif_trajectories_as_spans
+
+runs = [json.loads(line)["trajectory"] for line in open("results/<job>/<time>/trajectories.jsonl")]
+upload_atif_trajectories_as_spans(Client(base_url="http://localhost:6006"), runs, project_name="hermes-evals")
+```
+
+### What is specific to Hermes
+
+This is a tool for Hermes agents, not a generic framework. The Hermes parts are kept on one side:
+
+- **`hermes.py`** runs the agent and converts its session record. Nothing else reads Hermes's own format.
+- **Evaluators** read only `Trajectory`, so they know nothing about Hermes.
+- **Datasets** hold what is specific to your agent, such as the tool calls you expect.
 
 ## Calibrating evaluators
 
@@ -295,9 +312,9 @@ src/hermes_evals/
   cli.py          commands             runner.py   infer and grade phases
   config.py       jobs and datasets    hermes.py   HermesAgent: a clone, local or over SSH;
                                                    SandboxAgent: a saved agent, fresh for each run;
-                                                   to_trajectory(): session record → Trajectory
-  models.py       Case, Trajectory,
-                  Step, Score          stats.py    pass rates, clustered SE, Wilson CIs
+                                                   to_trajectory(): session record → ATIF
+  models.py       Case, Trajectory (ATIF),
+                  Score                stats.py    pass rates, clustered SE, Wilson CIs
   evaluators/     base.py + one file   report.py   summary, report.html, failure sheet
                   per evaluator
 datasets/example/ starter dataset      jobs/       smoke.yaml, full.yaml

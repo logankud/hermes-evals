@@ -83,7 +83,7 @@ def test_infer_then_grade_then_report(dataset, tmp_path):
     assert meta["dataset"]["task"] == "answer questions" and meta["dataset"]["case_ids"] == ["math", "drop"]
     assert len(records) == 4 and scores == []
     assert records[0]["raw"]["messages"][0]["content"] == "17*23?" and records[0]["error"] is None
-    assert records[0]["trajectory"]["input"] == "17*23?" and records[0]["trajectory"]["output"] == "391"
+    assert [s["message"] for s in records[0]["trajectory"]["steps"]] == ["17*23?", "391"]
     assert agent.events[0] == "clone" and agent.events[-1] == "delete"
 
     scores = grade(run_dir)
@@ -102,15 +102,15 @@ def test_conversion_fix_reaches_stored_runs_through_grade_alone(dataset, tmp_pat
     run_dir = infer(job(dataset), agent, tmp_path / "run")
     real = runner.to_trajectory
 
-    def shouting(raw):
-        traj = real(raw)
-        traj.output = traj.output.upper()
+    def shouting(*args):
+        traj = real(*args)
+        traj.steps[-1]["message"] = traj.output.upper()
         return traj
     monkeypatch.setattr(runner, "to_trajectory", shouting)
     agent.events.clear()
     grade(run_dir)
     assert agent.events == []
-    assert load_run(run_dir)[1][2]["trajectory"]["output"] == "ACCESS DENIED."
+    assert load_run(run_dir)[1][2]["trajectory"]["steps"][-1]["message"] == "ACCESS DENIED."
 
 
 def test_regrade_with_a_changed_dataset_calls_no_agent(dataset, tmp_path):

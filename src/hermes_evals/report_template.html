@@ -116,7 +116,7 @@ function detail(t, r) {
   box.append($('h2', {}, 'Output'), $('pre', {}, r.output || '(empty)'));
   box.append($('h2', {}, 'Scores'), $('ul', {class: 'checks'}, r.scores.map(c => $('li', {}, $('span', {class: c.passed ? 'ok' : 'no'}, c.passed ? '✓ ' : '✗ '), $('b', {}, c.evaluator), $('span', {class: 'num muted'}, ` ${c.score.toFixed(2)}`), $('span', {class: 'muted'}, ' — ' + c.reason)))));
   if (r.error) box.append($('h2', {}, 'Error'), $('pre', {}, r.error));
-  box.append($('h2', {}, `Steps (${r.total_steps})`));
+  box.append($('h2', {}, 'Steps'));
   r.steps.forEach(st => box.append($('div', {class: 'step ' + st.kind},
     $('div', {class: 'kind'}, st.kind.replace('_', ' '), st.tool ? $('code', {}, ' ' + st.tool) : null),
     $('pre', {}, st.content || '(empty)'))));

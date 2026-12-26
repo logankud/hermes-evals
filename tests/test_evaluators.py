@@ -25,7 +25,7 @@ QUESTION = TRAJ.input
 
 
 def reply(text: str, calls: list[ToolCall] | None = None) -> Trajectory:
-    return Trajectory(session_id="s", input="q", output=text, tool_calls=calls or [])
+    return Trajectory.from_parts("q", text, calls)
 
 
 def run(kind: str, trajectory: Trajectory, expected=None, input: str = "q", **options):
@@ -292,9 +292,9 @@ class CannedBehavior(Behavior):
         return self.answers
 
 
-CLARIFY_VIA_TOOL = Trajectory(session_id="s", input="What's the conversion rate?",
-                              output="I'd compute orders / sessions unless you say otherwise.",
-                              tool_calls=[ToolCall("clarify", '{"questions": [{"question": "Which rate?"}]}')])
+CLARIFY_VIA_TOOL = Trajectory.from_parts("What's the conversion rate?",
+                                         "I'd compute orders / sessions unless you say otherwise.",
+                                         [ToolCall("clarify", '{"questions": [{"question": "Which rate?"}]}')])
 
 
 def test_behavior_judge_scores_the_probability_of_the_expected_behavior():

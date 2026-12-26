@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from hermes_evals.hermes import HermesAgent, SandboxAgent, describe, to_trajectory
-from hermes_evals.models import HarnessError, Step
+from hermes_evals.models import HarnessError, ToolCall, Trajectory
 
 SESSION = json.loads((Path(__file__).parent / "fixtures" / "hermes_run.json").read_text())["session"]
 
@@ -13,10 +13,9 @@ SESSION = json.loads((Path(__file__).parent / "fixtures" / "hermes_run.json").re
 
 def test_session_record_converts_to_ordered_steps():
     traj = to_trajectory(SESSION)
-    assert [s.kind for s in traj.steps] == [
-        "user", "reasoning", "tool_call", "tool_result", "tool_call", "tool_result", "assistant"]
-    assert traj.steps[2].tool == "mcp__aws__manage_aws_athena_query_executions"
-    assert traj.steps[0].timestamp < traj.steps[-1].timestamp
+    assert [s["source"] for s in traj.steps] == ["user", "agent", "agent", "agent"]
+    assert traj.steps[1]["reasoning_content"].startswith("Count Q2 orders first")
+    assert traj.steps[0]["timestamp"] < traj.steps[-1]["timestamp"]
     assert traj.input.startswith("How many orders were placed in Q2 2026?")
     assert traj.output.startswith("Q2 2026 had 1,842 orders")
 
@@ -29,19 +28,42 @@ def test_tool_calls_are_paired_with_results():
 
 
 def test_totals_come_from_the_record_and_the_steps():
-    traj = to_trajectory(SESSION)
-    assert traj.session_id == "20261024_120000_abc123"
-    assert traj.model == "anthropic/claude-haiku-5.5"
-    assert traj.tools_used == ["mcp__aws__manage_aws_athena_query_executions"]  # distinct names
-    assert (traj.total_steps, traj.total_tool_calls, traj.total_llm_calls) == (7, 2, 3)
-    assert (traj.input_tokens, traj.output_tokens, traj.total_tokens) == (31120, 85, 31205)  # input includes cache
-    assert (traj.total_duration_s, traj.cost_usd) == (41.5, 0.0041)
+    traj = to_trajectory(SESSION, "0.21.5")
+    assert traj.atif["session_id"] == "20261024_120000_abc123"
+    assert traj.atif["agent"] == {
+        "name": "hermes-agent", "version": "0.21.5", "model_name": "anthropic/claude-haiku-5.5"}
+    assert traj.totals() == {
+        "tools_used": ["mcp__aws__manage_aws_athena_query_executions"],  # distinct names
+        "total_steps": 4, "total_tool_calls": 2, "total_llm_calls": 3,
+        "input_tokens": 31120, "output_tokens": 85, "total_tokens": 31205,  # input includes cache
+        "total_duration_s": 41.5, "cost_usd": 0.0041,
+    }
 
 
-def test_step_kind_rejects_unknown_values():
-    assert Step("tool_call", "{}").kind == "tool_call"
-    with pytest.raises(ValueError):
-        Step("tool_use", "{}")
+ODD = {"id": "s", "messages": [
+    {"role": "tool", "tool_call_id": "gone", "content": "result of a call that was dropped"},
+    {"role": "user", "content": "q"},
+    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": '{"broken'}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "bad arguments"},
+]}
+
+
+@pytest.mark.parametrize("trajectory", [
+    to_trajectory(SESSION), to_trajectory(ODD), Trajectory.from_parts("q", "a", [ToolCall("t", "{}", "r"), ToolCall("t", "[1")]),
+], ids=["session", "odd session", "hand-written"])
+def test_trajectories_pass_the_official_atif_validator(trajectory, tmp_path):
+    atif = pytest.importorskip("atif")  # needs Python 3.12
+    path = tmp_path / "trajectory.json"
+    path.write_text(json.dumps(trajectory.atif))
+    assert atif.validate(path) == []
+    path.write_text(json.dumps({**trajectory.atif, "steps": [{"source": "robot"}]}))
+    assert atif.validate(path) != []  # the validator does look
+
+
+def test_malformed_arguments_are_kept_as_the_model_wrote_them():
+    traj = to_trajectory(ODD)
+    assert traj.tool_calls == [ToolCall("t", '{"broken', "bad arguments")]
+    assert (traj.input, traj.output) == ("q", "")
 
 
 # -- the agent's commands, with the shell replaced -----------------------------------------

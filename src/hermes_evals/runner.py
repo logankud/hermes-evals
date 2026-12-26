@@ -5,8 +5,8 @@ grade: convert the stored records into Trajectories and score them.             
 
 A run folder holds run.json (what was evaluated), trajectories.jsonl and, once graded, scores.jsonl.
 One infer call makes one clone and runs every case on it, so a run has a single configuration by construction.
-Each trajectories.jsonl line keeps the raw record, so grading always re-converts it with the current
-code: fixing the conversion needs a regrade, not a rerun.
+Each trajectories.jsonl line holds the trajectory as an ATIF document and the raw record it came from. Grading
+always re-converts the record with the current code: fixing the conversion needs a regrade, not a rerun.
 """
 
 from __future__ import annotations
@@ -62,15 +62,16 @@ def infer(job: Job, agent: HermesAgent, run_dir: Path) -> Path:
                 step += 1
                 run_id = f"{case.id}-r{rep}"
                 raw, error = clone.ask(case.input)  # raises on setup failures
-                traj = to_trajectory(raw)
+                traj = to_trajectory(raw, clone.snapshot.get("hermes_version", "unknown"))
                 record = {"run_id": run_id, "case_id": case.id, "rep": rep, "input": case.input,
-                          "session_id": raw["id"], "error": error, "raw": raw, "trajectory": asdict(traj)}
+                          "session_id": raw["id"], "error": error, "raw": raw, "trajectory": traj.atif}
                 with traj_path.open("a") as f:
                     f.write(json.dumps(record) + "\n")
-                cost = f"${traj.cost_usd:.4f}" if traj.cost_usd is not None else "$?"
+                t = traj.totals()
+                cost = f"${t['cost_usd']:.4f}" if t["cost_usd"] is not None else "$?"
                 status = f"  ERROR {error[:60]}" if error else ""
-                logger.info(f"[{step}/{total}] {run_id:<28} {traj.total_duration_s:>6.1f}s  {traj.total_steps} steps  "
-                    f"{traj.total_tool_calls} tool calls  {traj.total_tokens:,} tokens  {cost}{status}")
+                logger.info(f"[{step}/{total}] {run_id:<28} {t['total_duration_s']:>6.1f}s  {t['total_steps']} steps  "
+                    f"{t['total_tool_calls']} tool calls  {t['total_tokens']:,} tokens  {cost}{status}")
     return run_dir
 
 
@@ -84,8 +85,8 @@ def grade(run_dir: Path, dataset_path: Path | None = None) -> list[RunScore]:
     cases = {c.id: c for c in dataset.cases}
     scores: list[RunScore] = []
     for r in records:
-        traj = to_trajectory(r["raw"])
-        r["trajectory"] = asdict(traj)  # keep the stored trajectory in step with the current conversion code
+        traj = to_trajectory(r["raw"], meta["agent"].get("hermes_version", "unknown"))
+        r["trajectory"] = traj.atif  # keep the stored trajectory in step with the current conversion code
         case = cases.get(r["case_id"])
         if case is None:
             logger.warning("%s: case %r is not in the dataset; skipped", r["run_id"], r["case_id"])
