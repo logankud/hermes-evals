@@ -37,7 +37,7 @@ def new_run_dir(job: Job, root: Path = Path("results")) -> Path:
 
 def infer(job: Job, agent: HermesAgent, run_dir: Path) -> Path:
     dataset = load_dataset(job.dataset)
-    cases = dataset.cases[: job.limit] if job.limit else dataset.cases
+    cases = job.select(dataset.cases)
     if (run_dir / META_FILE).exists():
         raise HarnessError(f"{run_dir} already holds a run; each run gets its own folder")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -102,10 +102,12 @@ def grade(run_dir: Path, dataset_path: Path | None = None) -> list[RunScore]:
         ))
     (run_dir / TRAJECTORIES_FILE).write_text("".join(json.dumps(r) + "\n" for r in records))
     (run_dir / SCORES_FILE).write_text("".join(json.dumps(asdict(rs)) + "\n" for rs in scores))
-    meta["grader"] = {  # how it was graded: the dataset version and every case's evaluator config
+    graded = {rs.case_id for rs in scores}
+    meta["grader"] = {  # how it was graded: the dataset version, and every case's evaluators and expected answer
         "graded_at": _now(),
         "dataset": {"name": dataset.name, "version": dataset.version, "path": str(dataset.path)},
-        "evaluators": {c.id: c.evaluators for c in dataset.cases if c.id in {rs.case_id for rs in scores}},
+        "evaluators": {c.id: c.evaluators for c in dataset.cases if c.id in graded},
+        "expected": {c.id: c.expected for c in dataset.cases if c.id in graded},
     }
     (run_dir / META_FILE).write_text(json.dumps(meta, indent=2))
     return scores

@@ -194,3 +194,31 @@ def test_eval_stops_before_inference_when_a_judge_key_is_missing(dataset, tmp_pa
     assert cli.main(["eval", str(job_file)]) == 2
     assert "needs OPENROUTER_API_KEY" in capsys.readouterr().err
     assert agent.events == []  # nothing was cloned or run
+
+
+def test_compare_shows_what_changed_and_warns_when_the_questions_differ(dataset, tmp_path):
+    before, after = tmp_path / "before", tmp_path / "after"
+    ANSWERS["17*23?"], right = ("400", []), ANSWERS["17*23?"]
+    try:
+        infer(job(dataset), FakeAgent(), before)
+    finally:
+        ANSWERS["17*23?"] = right
+    infer(job(dataset), FakeAgent(), after)
+    grade(before)
+    grade(after)
+    text = report.compare(before, after)
+    assert "0% → 50%  (+50 points, n=2)" in text and "better  math  0% → 100%" in text
+    assert "1 better, 0 worse, 1 the same" in text and "too few changes to be sure" in text
+    assert "warning" not in text
+
+    (dataset / "cases.jsonl").write_text(json.dumps({**CASES[0], "expected": "400"}))
+    grade(after)
+    text = report.compare(before, after)
+    assert "warning: some questions or checks differ" in text and "left out 1 cases" in text
+
+
+def test_running_one_case_by_id(dataset, tmp_path):
+    one = Job(name="t", dataset=dataset, case_ids=["drop"])
+    assert [r["case_id"] for r in load_run(infer(one, FakeAgent(), tmp_path / "run"))[1]] == ["drop"]
+    with pytest.raises(HarnessError, match="no case with ID dorp"):
+        infer(Job(name="t", dataset=dataset, case_ids=["dorp"]), FakeAgent(), tmp_path / "other")

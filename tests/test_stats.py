@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from hermes_evals.stats import cohen_kappa, corrected_pass_rate, pass_rate, wilson_interval
+from hermes_evals.stats import cohen_kappa, corrected_pass_rate, pass_rate, sign_test, wilson_interval
 
 Z95 = 1.959964
 
@@ -67,3 +67,10 @@ def test_corrected_pass_rate_undoes_a_lenient_judge():
     # True rate 0.6; judge TPR 0.9, TNR 0.7 -> observed = 0.6*0.9 + 0.4*0.3 = 0.66.
     assert corrected_pass_rate(0.66, 0.9, 0.7) == pytest.approx(0.6)
     assert math.isnan(corrected_pass_rate(0.5, 0.5, 0.5))
+
+
+def test_sign_test_is_the_chance_of_a_split_this_uneven():
+    assert sign_test(1, 0) == 1.0
+    assert sign_test(5, 0) == sign_test(0, 5) == pytest.approx(2 / 2**5)
+    assert sign_test(3, 3) == 1.0
+    assert sign_test(9, 1) == pytest.approx(2 * 11 / 2**10)

@@ -19,7 +19,17 @@ class Job:
     dataset: Path
     reps: int = 1
     limit: int | None = None
+    case_ids: list[str] | None = None  # only these cases
     agent: dict[str, Any] = field(default_factory=dict)  # HermesAgent or SandboxAgent settings
+
+    def select(self, cases: list[Case]) -> list[Case]:
+        """The dataset's cases that this job runs."""
+        if self.case_ids:
+            unknown = set(self.case_ids) - {c.id for c in cases}
+            if unknown:
+                raise HarnessError(f"{self.dataset}: no case with ID {', '.join(sorted(unknown))}")
+            cases = [c for c in cases if c.id in self.case_ids]
+        return cases[: self.limit] if self.limit else cases
 
 
 @dataclass
@@ -47,6 +57,7 @@ def load_job(path: str | Path, **overrides: Any) -> Job:
         dataset=Path(dataset),
         reps=int(overrides.get("reps") or data.get("reps") or 1),
         limit=overrides.get("limit") or data.get("limit"),
+        case_ids=overrides.get("case_ids"),
         agent=agent,
     )
 

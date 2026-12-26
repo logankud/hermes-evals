@@ -8,7 +8,7 @@ A profile is tested on a throwaway clone. Every inference run happens on a throw
         clone.fetch(session_id)         # hermes -p <clone> sessions export ... -> raw record
                                         # leaving the block deletes the clone, however it is left
 
-    clone.ask(input)                    # run + fetch -> (raw record, error)
+    clone.ask(input)                    # run + fetch, with any handoffs -> (raw record, error)
     to_trajectory(raw)                  # raw record -> Trajectory (ATIF), used by infer and again by grade
 
 The clone carries config, credentials, SOUL.md, skills and MCP servers, but not memories, session history or
@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
 import shlex
 import subprocess
 from collections.abc import Iterator
@@ -32,9 +34,15 @@ from typing import Any
 
 import yaml
 
-from .models import HarnessError, Trajectory, atif_document, atif_tool_call
+from .models import CommandTimeout, HarnessError, Trajectory, atif_document, atif_tool_call
 
 SOURCE_TAG = "hermes-evals"  # session source tag inside the clone
+
+# One profile hands work to another by running `hermes -p <profile> chat ...`, which prints the new session's ID.
+_HANDOFF_PROFILE = re.compile(r"\bhermes\s(?:[^|;&\n]*?\s)?(?:-p|--profile)[ =]([\w-]+)")
+_HANDOFF_SESSION = re.compile(r"session_id: (\w+)")  # inside JSON, so a literal \n can come right before it
+
+logger = logging.getLogger(__name__)
 
 
 class HermesAgent:
@@ -118,7 +126,7 @@ class HermesAgent:
         except FileNotFoundError as exc:
             raise HarnessError(f"'{cmd[0]}' not found. Is Hermes installed and on PATH?") from exc
         except subprocess.TimeoutExpired as exc:
-            raise HarnessError(f"timed out after {timeout:.0f}s: {shlex.join(cmd)}") from exc
+            raise CommandTimeout(f"timed out after {timeout:.0f}s: {shlex.join(cmd)}") from exc
         if proc.returncode == 255 and self.ssh:
             raise HarnessError(f"ssh to {self.ssh} failed: {proc.stderr.strip()[-300:]}")
         return proc
@@ -198,10 +206,10 @@ class HermesClone:
             raise HarnessError(f"provider error before any output: {error}")
         return result["session_id"], error
 
-    def fetch(self, session_id: str) -> dict[str, Any]:
+    def fetch(self, session_id: str, profile: str | None = None) -> dict[str, Any]:
         """The session's raw record, exactly as `hermes sessions export` gives it."""
         args = ["sessions", "export", "--session-id", session_id, "--format", "jsonl", "-"]
-        out = self.agent._hermes(args, profile=self.name)
+        out = self.agent._hermes(args, profile=profile or self.name)
         rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
         if not rows:
             raise HarnessError(f"session {session_id} could not be exported: {_tail(out)}")
@@ -209,8 +217,37 @@ class HermesClone:
 
     def ask(self, input: str) -> tuple[dict[str, Any], str | None]:
         """Run one input and return its raw record, and an error if the run ended badly."""
-        session_id, error = self.run(input)
-        return self.fetch(session_id), error
+        try:
+            session_id, error = self.run(input)
+        except CommandTimeout as exc:  # one stuck question must not end the evaluation
+            return {"id": "timed-out", "messages": [{"role": "user", "content": input}]}, str(exc)
+        raw = self.fetch(session_id)
+        self._add_handoffs(raw, seen={session_id})
+        return raw, error
+
+    def _add_handoffs(self, raw: dict[str, Any], seen: set[str]) -> None:
+        """Add the record of every session this one started in another profile, as
+        `raw["handoffs"][tool call ID] = [{"profile", "record"}, ...]`."""
+        messages = raw.get("messages") or []
+        commands = {tc["id"]: tc["function"].get("arguments") or ""
+                    for m in messages for tc in m.get("tool_calls") or []}
+        for msg in messages:
+            call_id = msg.get("tool_call_id")
+            profiles = dict.fromkeys(_HANDOFF_PROFILE.findall(commands.get(call_id, "")))
+            for session_id in _HANDOFF_SESSION.findall(str(msg.get("content") or "")) if profiles else []:
+                if session_id in seen:
+                    continue
+                seen.add(session_id)
+                for profile in profiles:
+                    try:
+                        record = self.fetch(session_id, profile)
+                    except HarnessError:
+                        continue
+                    self._add_handoffs(record, seen)
+                    raw.setdefault("handoffs", {}).setdefault(call_id, []).append({"profile": profile, "record": record})
+                    break
+                else:
+                    logger.warning("handed-off session %s was not found; its steps are missing", session_id)
 
 
 class SandboxRuns(HermesClone):
@@ -237,6 +274,7 @@ def to_trajectory(raw: dict[str, Any], version: str = "unknown") -> Trajectory:
     """Convert a `hermes sessions export` row into a Trajectory. Pure: no I/O, so stored records can be
     re-converted at grading time with the current code. `version` is the Hermes version, which the row lacks."""
     steps: list[dict[str, Any]] = []
+    subagents: list[dict[str, Any]] = []
     step_of: dict[str, dict[str, Any]] = {}  # tool call ID -> the step that made the call
     for msg in raw.get("messages") or []:
         role, content = msg.get("role"), msg.get("content") or ""
@@ -256,13 +294,19 @@ def to_trajectory(raw: dict[str, Any], version: str = "unknown") -> Trajectory:
                 step_of[tc["id"]] = step
             steps.append(step)
         elif role == "tool":
-            result = {"content": content}
+            result: dict[str, Any] = {"content": content}
             owner = step_of.get(msg.get("tool_call_id"))
             if owner is None:  # its call is no longer in the record, e.g. after Hermes shortened a long chat
                 owner = {**step, "source": "system", "message": ""}
                 steps.append(owner)
             else:
                 result["source_call_id"] = msg["tool_call_id"]
+            for handoff in (raw.get("handoffs") or {}).get(msg.get("tool_call_id"), []):
+                doc = to_trajectory(handoff["record"], version).atif
+                doc["trajectory_id"] = doc["session_id"]
+                doc["agent"]["extra"] = {"profile": handoff["profile"]}
+                subagents.append(doc)
+                result.setdefault("subagent_trajectory_ref", []).append({"trajectory_id": doc["trajectory_id"]})
             owner.setdefault("observation", {"results": []})["results"].append(result)
 
     prompt_tokens = ("input_tokens", "cache_read_tokens", "cache_write_tokens")  # ATIF counts cached ones too
@@ -281,7 +325,8 @@ def to_trajectory(raw: dict[str, Any], version: str = "unknown") -> Trajectory:
     agent = {"name": "hermes-agent", "version": version}
     if raw.get("model"):
         agent["model_name"] = raw["model"]
-    return Trajectory(atif_document(agent, steps, session_id=raw["id"], final_metrics=metrics))
+    fields = {"subagent_trajectories": subagents} if subagents else {}
+    return Trajectory(atif_document(agent, steps, session_id=raw["id"], final_metrics=metrics, **fields))
 
 
 def _iso(timestamp: float) -> str:

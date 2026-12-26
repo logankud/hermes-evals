@@ -1,6 +1,7 @@
 """Every figure in the final answer appears in the run's own data: a tool result or the user's request.
 
-Catches invented numbers without needing an expected answer. A figure the agent derived itself, such as a sum or a
+Catches invented numbers without needing an expected answer, including ones that came from another agent: after a
+handoff, that agent's own tool results count, not its reply. A figure the agent derived itself, such as a sum or a
 percentage it computed, counts as ungrounded; that's deliberate, since the check can't verify the arithmetic.
 Plain integers below `ignore_below` (list markers, small counts like "Top 3") are skipped; percentages,
 decimals and amounts ("4.8%", "0.5", "$7") are always checked. Dates and bare years ("Q2 2026",
@@ -25,7 +26,7 @@ class Grounded(CodeEvaluator):
         claimed = [f.value for f in figures(text) if not (f.plain and abs(f.value) < self.ignore_below)]
         if not claimed:
             return 1.0, "no figures to check"
-        sources = numbers(input) + [n for call in trajectory.tool_calls for n in numbers(call.result or "")]
+        sources = numbers(input) + [n for text in trajectory.evidence for n in numbers(text)]
         ungrounded = [n for n in claimed if not any(close(n, s, self.rel_tol) for s in sources)]
         if ungrounded:
             return 1 - len(ungrounded) / len(claimed), f"not in any tool result: {ungrounded}"

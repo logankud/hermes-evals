@@ -14,6 +14,10 @@ class HarnessError(RuntimeError):
     """A setup problem (bad config, unreachable host, provider rejected the key). Never scored."""
 
 
+class CommandTimeout(HarnessError):
+    """A command took too long. While the agent is answering, that is the agent's failure, and is scored."""
+
+
 @dataclass
 class Case:
     """One dataset entry: the input to send the agent, and what we expect of what it does."""
@@ -84,16 +88,41 @@ class Trajectory:
                 calls.append(ToolCall(c["function_name"], text, results.get(c["tool_call_id"])))
         return calls
 
+    @property
+    def subagents(self) -> list[Trajectory]:
+        """The runs of other agents that this one handed work to."""
+        return [Trajectory(doc) for doc in self.atif.get("subagent_trajectories", [])]
+
+    @property
+    def all_tool_calls(self) -> list[ToolCall]:
+        """The agent's own calls, then those of every agent it handed work to."""
+        return self.tool_calls + [c for sub in self.subagents for c in sub.all_tool_calls]
+
+    @property
+    def evidence(self) -> list[str]:
+        """Every tool result. For a handoff that is what the other agent's tools returned, not what it said."""
+        found = [r.get("content") or "" for step in self.steps for r in step.get("observation", {}).get("results", [])
+                 if not r.get("subagent_trajectory_ref")]
+        return found + [text for sub in self.subagents for text in sub.evidence]
+
     def totals(self) -> dict[str, Any]:
-        """The run's counts and spend, for the log and the report. Input tokens include cached ones."""
+        """The run's counts and spend, for the log and the report. All but `total_steps`, `tools_used` and the
+        duration include the agents it handed work to. Input tokens include cached ones."""
         m = self.atif.get("final_metrics", {})
-        extra, calls = m.get("extra", {}), self.tool_calls
-        tokens_in, tokens_out = m.get("total_prompt_tokens", 0), m.get("total_completion_tokens", 0)
+        extra, subs = m.get("extra", {}), [sub.totals() for sub in self.subagents]
+
+        def plus_subs(own: int, key: str) -> int:
+            return own + sum(s[key] for s in subs)
+
+        tokens_in = plus_subs(m.get("total_prompt_tokens", 0), "input_tokens")
+        tokens_out = plus_subs(m.get("total_completion_tokens", 0), "output_tokens")
+        costs = [c for c in (m.get("total_cost_usd"), *(s["cost_usd"] for s in subs)) if c is not None]
         return {
-            "tools_used": list(dict.fromkeys(c.name for c in calls)),
-            "total_steps": len(self.steps), "total_tool_calls": len(calls), "total_llm_calls": extra.get("llm_calls", 0),
+            "tools_used": list(dict.fromkeys(c.name for c in self.tool_calls)),
+            "total_steps": len(self.steps), "total_tool_calls": len(self.all_tool_calls),
+            "total_llm_calls": plus_subs(extra.get("llm_calls", 0), "total_llm_calls"),
             "input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out,
-            "cost_usd": m.get("total_cost_usd"), "total_duration_s": extra.get("duration_s", 0.0),
+            "cost_usd": sum(costs) if costs else None, "total_duration_s": extra.get("duration_s", 0.0),
         }
 
 

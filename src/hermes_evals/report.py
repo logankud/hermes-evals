@@ -13,7 +13,7 @@ from pathlib import Path
 from .hermes import describe
 from .models import HarnessError, RunScore, Trajectory
 from .runner import load_run
-from .stats import PassRate, pass_rate
+from .stats import PassRate, pass_rate, sign_test
 
 REPORT_FILE, TAGS_FILE = "report.html", "failure_tags.csv"
 CAUSES = ("model", "prompt", "grader", "retrieval")
@@ -37,20 +37,29 @@ def _clean(value):
     return value
 
 
-def _rows(trajectory: Trajectory) -> list[dict]:
-    """The steps as the report lists them: one row per message, thought, tool call and tool result."""
-    rows = []
+def _rows(trajectory: Trajectory, profile: str | None = None) -> list[dict]:
+    """The steps as the report lists them: one row per message, thought, tool call and tool result. The steps of
+    an agent it handed work to follow the result of that call."""
+    rows: list[dict] = []
+
+    def add(kind: str, content: str | None, tool: str | None = None) -> None:
+        if content:
+            rows.append({"kind": kind, "tool": tool, "content": content[:1200], "profile": profile})
+
+    subagents = {sub.atif["trajectory_id"]: sub for sub in trajectory.subagents}
     for step in trajectory.steps:
         calls = step.get("tool_calls", [])
-        speaker = "assistant" if step["source"] == "agent" else step["source"]
-        parts = [("reasoning", None, step.get("reasoning_content")), (speaker, None, step["message"])]
+        names = {c["tool_call_id"]: c["function_name"] for c in calls}
+        add("reasoning", step.get("reasoning_content"))
+        add("assistant" if step["source"] == "agent" else step["source"], step["message"])
         for c in calls:
             text = c.get("extra", {}).get("raw_arguments") or json.dumps(c["arguments"], ensure_ascii=False)
-            parts.append(("tool_call", c["function_name"], text))
-        names = {c["tool_call_id"]: c["function_name"] for c in calls}
+            add("tool_call", text, c["function_name"])
         for r in step.get("observation", {}).get("results", []):
-            parts.append(("tool_result", names.get(r.get("source_call_id")), r.get("content") or "(empty)"))
-        rows += [{"kind": kind, "tool": tool, "content": text[:1200]} for kind, tool, text in parts if text]
+            add("tool_result", r.get("content") or "(empty)", names.get(r.get("source_call_id")))
+            for ref in r.get("subagent_trajectory_ref", []):
+                sub = subagents[ref["trajectory_id"]]
+                rows += _rows(sub, sub.atif["agent"]["extra"]["profile"])
     return rows
 
 
@@ -117,6 +126,53 @@ def summary(run_dir: Path) -> str:
         lines.append(f"  {name:<20} {pct(c['rate']):>5}  ({pct(c['lo'])}–{pct(c['hi'])})  n={c['n_runs']}")
     cost = "unknown" if t["cost_usd"] is None else f"${t['cost_usd']:.4f}"
     lines.append(f"errors {t['errors']}  ·  tokens {t['tokens']:,}  ·  agent cost {cost}")
+    return "\n".join(lines)
+
+
+def compare(before: Path, after: Path) -> str:
+    """What changed between two graded runs, over the cases both ran."""
+    old, new = build(before), build(after)
+    old_cases, new_cases = ({c["id"]: c for c in run["cases"]} for run in (old, new))
+    shared = [i for i in old_cases if i in new_cases]
+    if not shared:
+        raise HarnessError("these runs have no cases in common")
+
+    def rate(case: dict) -> float:
+        return sum(r["passed"] for r in case["runs"]) / len(case["runs"])
+
+    def cost(cases: dict) -> str:
+        """Per question, so runs with different repeats compare fairly."""
+        known = [r["cost_usd"] for i in shared for r in cases[i]["runs"] if r["cost_usd"] is not None]
+        return f"${sum(known) / len(known):.4f}" if known else "unknown"
+
+    def line(label: str, ids: list[str]) -> str:
+        a, b = (sum(rate(cases[i]) for i in ids) / len(ids) for cases in (old_cases, new_cases))
+        return f"{label:<20} {100 * a:.0f}% → {100 * b:.0f}%  ({100 * (b - a):+.0f} points, n={len(ids)})"
+
+    change = {i: rate(new_cases[i]) - rate(old_cases[i]) for i in shared}
+    better, worse = [i for i in shared if change[i] > 0], [i for i in shared if change[i] < 0]
+    lines = [f"before  {describe(old['meta']['agent'])}  ·  {old['meta']['agent'].get('model')}",
+             f"after   {describe(new['meta']['agent'])}  ·  {new['meta']['agent'].get('model')}", "",
+             line("pass rate", shared)]
+    for name in sorted({new_cases[i]["category"] for i in shared}):
+        lines.append(line(f"  {name}", [i for i in shared if new_cases[i]["category"] == name]))
+    lines += [f"cost per question    {cost(old_cases)} → {cost(new_cases)}", ""]
+    for label, ids in (("better", better), ("worse", worse)):
+        lines += [f"{label:<7} {i}  {100 * rate(old_cases[i]):.0f}% → {100 * rate(new_cases[i]):.0f}%" for i in ids]
+    lines.append(f"{len(better)} better, {len(worse)} worse, {len(shared) - len(better) - len(worse)} the same")
+    if better or worse:
+        p = sign_test(len(better), len(worse))
+        lines.append(f"chance alone would do this {100 * p:.0f}% of the time"
+                     + ("" if p < 0.05 else ": too few changes to be sure"))
+
+    def asked(run: dict, cases: dict, i: str) -> tuple:
+        grader = run["meta"]["grader"]
+        return cases[i]["input"], grader["evaluators"].get(i), grader.get("expected", {}).get(i)
+
+    if any(asked(old, old_cases, i) != asked(new, new_cases, i) for i in shared):
+        lines.append("warning: some questions or checks differ between these runs, so the scores may not compare")
+    if skipped := len(old_cases) + len(new_cases) - 2 * len(shared):
+        lines.append(f"left out {skipped} cases that only one run has")
     return "\n".join(lines)
 
 

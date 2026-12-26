@@ -73,6 +73,16 @@ def wilson_interval(p: float, n: float, confidence: float = 0.95) -> tuple[float
     return max(0.0, center - half), min(1.0, center + half)
 
 
+def sign_test(better: int, worse: int) -> float:
+    """How often chance alone would split the changed cases at least this unevenly (two-sided exact sign test).
+
+    Cases that scored the same in both runs say nothing about direction, so they are left out.
+    """
+    n = better + worse
+    tail = sum(math.comb(n, k) for k in range(min(better, worse) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
 def cohen_kappa(truth: Sequence[bool], predicted: Sequence[bool]) -> float:
     """Agreement between two raters beyond what chance alone would produce: 1 is perfect, 0 is chance level.
 

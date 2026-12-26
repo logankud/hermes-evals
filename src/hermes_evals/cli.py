@@ -26,6 +26,7 @@ def _job_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", help="model for the agent (default: the profile's)")
     p.add_argument("--provider", help="provider for the agent (default: the profile's)")
     p.add_argument("--limit", type=int, help="only the first N cases")
+    p.add_argument("--case", metavar="ID", action="append", help="only this case; repeat for more")
     p.add_argument("--reps", type=int, help="runs per case")
 
 
@@ -37,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("grade", help="score a run's saved trajectories and write report.html (no agent calls)")
     g.add_argument("run_dir", type=Path)
     g.add_argument("--dataset", type=Path, help="grade with this dataset instead of the one used for inference")
+    cmp = sub.add_parser("compare", help="show what changed between two graded runs")
+    cmp.add_argument("before", type=Path)
+    cmp.add_argument("after", type=Path)
     lab = sub.add_parser("label", help="write failure_tags.csv for a graded run")
     lab.add_argument("run_dir", type=Path)
     smp = sub.add_parser("sample", help="copy a run's responses into a calibration set for you to label")
@@ -60,10 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("eval", "infer"):
             job = load_job(args.job, dataset=args.dataset, ssh=args.ssh, snapshot=args.agent, profile=args.profile,
-                           model=args.model, provider=args.provider, limit=args.limit, reps=args.reps)
+                           model=args.model, provider=args.provider, limit=args.limit, case_ids=args.case, reps=args.reps)
             if args.command == "eval":
-                cases = load_dataset(job.dataset).cases
-                check_judge_keys(cases[: job.limit] if job.limit else cases)
+                check_judge_keys(job.select(load_dataset(job.dataset).cases))
             run_dir = new_run_dir(job)
             print(f"{args.command} {job.name}: {job.dataset} → {run_dir}", flush=True)
             try:
@@ -92,11 +95,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.run}: {args.evaluator} passed {100 * observed:.0f}% of runs; "
                       f"corrected for its errors: {fixed}")
             return 0
+        if args.command == "compare":
+            print(report.compare(args.before, args.after))
+            return 0
         if args.command == "label":
             path = report.export_failure_sheet(run_dir)
             print(f"wrote {path}" if path else "nothing to write (no failed runs, or the sheet already exists)")
             return 0
-        grade(run_dir, getattr(args, "dataset", None) if args.command == "grade" else None)
+        try:
+            grade(run_dir, getattr(args, "dataset", None) if args.command == "grade" else None)
+        except HarnessError as exc:
+            exc.add_note(f"the agent's answers are saved. to score them again: hermes-evals grade {run_dir}")
+            raise
         print()
         print(report.summary(run_dir))
         print(f"\nreport: {report.write(run_dir)}")

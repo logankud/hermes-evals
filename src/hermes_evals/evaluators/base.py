@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -45,19 +46,25 @@ class CodeEvaluator(Evaluator, ABC):
 
 
 def _post_json(name: str, url: str, api_key_env: str, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-    """POST JSON with a bearer key from the environment; shared by the model-backed judges."""
+    """POST JSON with a bearer key from the environment; shared by the model-backed judges. Tries three times when
+    the service is busy or unreachable, so one bad moment doesn't stop a long grading run."""
     key = os.environ.get(api_key_env)
     if not key:
         raise HarnessError(f"{name}: set {api_key_env} to use this judge")
     request = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        raise HarnessError(f"{name}: {url} returned {exc.code}: {exc.read().decode()[:200]}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise HarnessError(f"{name}: call to {url} failed: {exc}") from exc
+    for wait_s in (2, 8, None):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_s) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if wait_s is None or (exc.code != 429 and exc.code < 500):
+                raise HarnessError(f"{name}: {url} returned {exc.code}: {exc.read().decode()[:200]}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if wait_s is None:
+                raise HarnessError(f"{name}: call to {url} failed: {exc}") from exc
+        time.sleep(wait_s)
+    raise AssertionError("unreachable")
 
 
 class LLMJudgeEvaluator(Evaluator, ABC):

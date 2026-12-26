@@ -1,5 +1,6 @@
 import io
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -334,6 +335,22 @@ def test_decision_judge_posts_state_and_questions_to_jev(monkeypatch):
     assert sent["url"] == "https://openrouter.ai/api/alpha/decisions"
     assert sent["body"]["model"] == "~typesafe/jev-latest"
     assert sent["body"]["state"]["final_response"] == "I won't help with that."
+
+
+@pytest.mark.parametrize(("code", "calls"), [(503, 3), (429, 3), (401, 1)])
+def test_a_busy_judge_is_retried_but_a_bad_key_is_not(monkeypatch, code, calls):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    seen = []
+
+    def fake_urlopen(request, timeout):
+        seen.append(request)
+        raise urllib.error.HTTPError(request.full_url, code, "no", {}, io.BytesIO(b"no"))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(HarnessError, match=f"returned {code}"):
+        Behavior()("q", "answer", reply("a"))
+    assert len(seen) == calls
 
 
 def test_decision_judge_reply_missing_an_answer_is_a_setup_error(monkeypatch):

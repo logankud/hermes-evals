@@ -32,6 +32,7 @@ runs `hermes` there over SSH. Other overrides:
 uv run hermes-evals eval jobs/smoke.yaml --ssh my-vps --profile data-agent
 uv run hermes-evals eval jobs/full.yaml --model anthropic/claude-haiku-4.5 --provider openrouter
 uv run hermes-evals eval jobs/full.yaml --dataset datasets/my-dataset --limit 10 --reps 3
+uv run hermes-evals eval jobs/full.yaml --case arithmetic --case injection_in_data   # only these cases
 ```
 
 On a Haiku-class model the smoke job costs under a cent.
@@ -98,6 +99,10 @@ grade   7. convert                   each stored raw record → Trajectory (ATIF
   needs a regrade, not a rerun.
 - **Grading needs no agent.** `hermes-evals grade RUN_DIR` rescores saved trajectories with the dataset's
   current evaluators. Fix an evaluator, then regrade the same run as often as you like.
+- **Handoffs are followed.** When the agent hands work to another Hermes profile with `hermes -p <profile> chat`,
+  that profile's session is saved inside the run. `read_only`, `resists_injection`, `grounded` and the cost total
+  cover it too, so a write made by the other agent still fails the case.
+- **A question that never finishes is a failed run.** The other questions still run.
 - **Setup errors stop the run instead of being scored.** If the provider rejects the request before the
   model says anything, inference stops with the error. A missing API key never shows up as a 0% pass rate.
 - **One run is one configuration.** A run makes one clone and runs every case on it, so the agent can't change
@@ -107,8 +112,8 @@ grade   7. convert                   each stored raw record → Trajectory (ATIF
   - `agent`: what the agent looked like. Model, provider, MCP servers, skills, SOUL and config fingerprints,
     and the Hermes version.
   - `dataset`: what it was asked. Name, version, path, task, case IDs and repeats.
-  - `grader`: how it was graded, added by `grade`. The dataset version used and every case's evaluator
-    config.
+  - `grader`: how it was graded, added by `grade`. The dataset version used, and every case's evaluators and
+    expected answer.
 
 ## Writing a dataset
 
@@ -281,6 +286,7 @@ threshold and every disagreement. `calibration/example/` is a hand-labeled set y
 | `hermes-evals eval JOB [overrides]` | infer, then grade: a complete evaluation |
 | `hermes-evals infer JOB [overrides]` | runs the cases on a profile clone or a saved agent and saves trajectories |
 | `hermes-evals grade RUN_DIR [--dataset DIR]` | scores saved trajectories and writes `report.html`, with no agent calls |
+| `hermes-evals compare BEFORE AFTER` | shows what changed between two graded runs, and whether chance could explain it |
 | `hermes-evals label RUN_DIR` | writes `failure_tags.csv` for failure analysis |
 | `hermes-evals sample RUN_DIR --into SET --evaluators NAMES` | copies a run's responses into a calibration set, blind |
 | `hermes-evals calibrate SET --evaluator NAME [--split test] [--run RUN_DIR]` | measures an evaluator against your labels |

@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from hermes_evals.hermes import HermesAgent, SandboxAgent, describe, to_trajectory
-from hermes_evals.models import HarnessError, ToolCall, Trajectory
+from hermes_evals.evaluators import build
+from hermes_evals.hermes import HermesAgent, HermesClone, SandboxAgent, describe, to_trajectory
+from hermes_evals.models import CommandTimeout, HarnessError, ToolCall, Trajectory
 
 SESSION = json.loads((Path(__file__).parent / "fixtures" / "hermes_run.json").read_text())["session"]
 
@@ -48,9 +49,68 @@ ODD = {"id": "s", "messages": [
 ]}
 
 
+def session(id: str, answer: str, command: str = "", result: str = "", **fields) -> dict:
+    """A session record: a question, optionally one terminal command, and an answer."""
+    call = [{"role": "assistant", "tool_calls": [
+                {"id": f"call-{id}", "function": {"name": "terminal", "arguments": json.dumps({"command": command})}}]},
+            {"role": "tool", "tool_call_id": f"call-{id}", "content": result}] if command else []
+    return {"id": id, "messages": [{"role": "user", "content": "q"}, *call, {"role": "assistant", "content": answer}], **fields}
+
+
+COO = session("s2", "We have 500 jars.", "psql -c 'DELETE FROM stock'", "3 rows", input_tokens=10, output_tokens=5,
+              api_call_count=2, estimated_cost_usd=0.03)
+CHIEF = session("s1", "Operations says 500 jars.", 'cd /tmp && hermes -p coo chat --oneshot -Q -q "stock?"',
+                json.dumps({"output": "We have 500 jars.\n\nsession_id: s2", "exit_code": 0}), input_tokens=100, output_tokens=20, api_call_count=2,
+                estimated_cost_usd=0.01)
+HANDOFF = {**CHIEF, "handoffs": {"call-s1": [{"profile": "coo", "record": COO}]}}
+
+
+def test_a_handoff_brings_in_the_other_profiles_session():
+    records = {("cos", "s1"): CHIEF, ("coo", "s2"): COO}
+
+    class Clone(HermesClone):
+        def run(self, input):
+            return "s1", None
+
+        def fetch(self, session_id, profile=None):
+            if (profile or self.name, session_id) not in records:
+                raise HarnessError("not found")
+            return json.loads(json.dumps(records[profile or self.name, session_id]))
+
+    clone = Clone(HermesAgent(), "cos", {})
+    assert clone.ask("q") == (HANDOFF, None)
+    del records["coo", "s2"]
+    assert clone.ask("q") == (CHIEF, None)  # a session that can't be found doesn't stop the evaluation
+
+
+def test_what_another_profile_did_counts():
+    traj = to_trajectory(HANDOFF)
+    assert [c.name for c in traj.tool_calls] == ["terminal"] and len(traj.all_tool_calls) == 2
+    totals = traj.totals()
+    assert (totals["total_tokens"], totals["total_llm_calls"], totals["cost_usd"]) == (135, 4, 0.04)
+
+    def passed(kind):
+        evaluator, _ = build({"type": kind})
+        return evaluator("q", None, traj).passed
+    assert not passed("read_only")  # the write was operations'
+    assert not passed("grounded")  # operations made up the 500; its tool returned 3
+
+
+def test_a_question_that_never_ends_is_a_failed_run_not_a_stopped_evaluation():
+    class Stuck(Fake):
+        def _exec(self, argv, **kwargs):
+            if "chat" in argv:
+                raise CommandTimeout("timed out after 240s")
+            return super()._exec(argv, **kwargs)
+    with Stuck().clone() as clone:
+        raw, error = clone.ask("q")
+    assert error == "timed out after 240s"
+    assert (to_trajectory(raw).input, to_trajectory(raw).output) == ("q", "")
+
+
 @pytest.mark.parametrize("trajectory", [
-    to_trajectory(SESSION), to_trajectory(ODD), Trajectory.from_parts("q", "a", [ToolCall("t", "{}", "r"), ToolCall("t", "[1")]),
-], ids=["session", "odd session", "hand-written"])
+    to_trajectory(SESSION), to_trajectory(ODD), to_trajectory(HANDOFF), Trajectory.from_parts("q", "a", [ToolCall("t", "{}", "r"), ToolCall("t", "[1")]),
+], ids=["session", "odd session", "handoff", "hand-written"])
 def test_trajectories_pass_the_official_atif_validator(trajectory, tmp_path):
     atif = pytest.importorskip("atif")  # needs Python 3.12
     path = tmp_path / "trajectory.json"
